@@ -15,19 +15,27 @@ directly (hello / batch / orders), with no vendored code.
   basket across all seven symbols (split into eight orders, already
   past the 8-trade guardrail), so a rally from the open is never
   missed while indicators warm up.
-- **Gross-exposure state machine:** trade rarely — every round trip
-  pays 10 bps fee + 5 bps slippage + pool impact, and hourly name
-  rotation tested worse than its fees in both trending and
-  mean-reverting windows. Cut gross to 30% on a broad sell-off
-  (index −2% since start with breadth ≤ 3, or −5% in 12h), to 18%
-  in a crash (index −6%), re-risk only on a confirmed recovery,
-  with a 14-bar cooldown between state changes.
-- **Allocation:** near equal weight with a small
-  oversold-but-stabilising tilt (24h dip + 6h turn, volatility
-  normalised); SOL + JITOSOL cluster capped at 42%; single-name
-  target capped at 24% (hard cap 25%).
-- **Disaster insurance:** 18% trailing stop per held name, equity
-  drawdown breaker past 12%, late-window trade-count insurance.
+- **Gross-exposure state machine, asymmetric speed:** trade rarely —
+  every round trip pays 10 bps fee + 5 bps slippage + pool impact.
+  De-risking is decisive and fast: a broad sell-off (index −1.2%
+  since start with breadth ≤ 3, −2.5% in 12h, or a weak-breadth
+  −2.5% 6h drop) cuts straight to 28% gross, a crash (−6% since
+  start or −7% in 12h) to 14%, with only a 5-bar cooldown between
+  cuts. Re-risking is slow (12-bar cooldown) and judged on recent
+  momentum plus breadth, not only on retracing the opening level,
+  stepping 14% → 28% → 65% → 99%.
+- **Volatility targeting:** when hourly index volatility exceeds
+  0.7%, the committed gross is trimmed in proportion to the excess
+  (max 25%); the trim applies to the target only, so exposure
+  returns by itself when volatility normalises.
+- **Allocation:** near equal weight (mild sqrt-inverse-vol base)
+  with an oversold-but-stabilising tilt (24h dip vs index + 6h
+  turn, volatility normalised), water-filled under the caps;
+  SOL + JITOSOL cluster capped at 42%; single-name target capped
+  at 24% (hard cap 25%).
+- **Disaster insurance:** volatility-scaled trailing stop per held
+  name (at least 10% below peak), equity drawdown breaker past
+  10%, late-window trade-count insurance.
 
 ## Validation
 
