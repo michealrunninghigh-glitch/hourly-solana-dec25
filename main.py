@@ -21,12 +21,11 @@ machine:
    since the first bar. A since-start anchor alone would keep the
    book defensive through a genuine V-shaped recovery that never
    quite retraces the opening level.
-3. Allocation is inverse-volatility with a relative-strength tilt
-   instead of an oversold tilt: in a broad sell-off, systematically
-   adding to the weakest names fights the trend, while the calmest,
-   relatively strongest names carry a defensive book better. A
-   small stabilisation term still rewards names that have stopped
-   falling. Volatility targeting trims gross when hourly index
+3. Allocation blends sqrt-inverse-volatility weights with a mild
+   dip tilt dominated by a stabilisation term: hourly crypto
+   mean-reverts enough that a pure strength tilt chases, but a
+   name still in freefall scores below one that has stopped
+   falling, and calmer names carry a defensive book better. Volatility targeting trims gross when hourly index
    volatility spikes, whatever the state machine says.
 
 A vol-scaled trailing stop and an equity drawdown breaker remain
@@ -44,9 +43,9 @@ import sys
 STARTER_GROSS = 0.99          # equal-weight basket on the first bar
 MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap 0.25)
 GROSS_FULL = 0.99
-GROSS_MID = 0.72
-GROSS_LOW = 0.34
-GROSS_FLAT = 0.20
+GROSS_MID = 0.65
+GROSS_LOW = 0.28
+GROSS_FLAT = 0.14
 BAND = 0.03                   # ignore target changes under 3% equity
 
 # --- State-machine thresholds (index = equal-weight log return) -----
@@ -59,9 +58,9 @@ COOLDOWN_CUT = 5              # bars between successive de-risk steps
 COOLDOWN_RERISK = 12          # bars before any re-risk step
 
 # --- Allocation -------------------------------------------------------
-W_STRENGTH = 0.55             # 24h relative-strength tilt
-W_TURN = 0.45                 # 6h stabilisation tilt
-TILT_SCALE = 0.22             # softmax temperature for the tilt
+W_STRENGTH = -0.25            # mild 24h dip tilt (mean reversion)
+W_TURN = 0.55                 # 6h stabilisation tilt dominates
+TILT_SCALE = 0.20             # softmax temperature for the tilt
 VOL_FLOOR = 0.002             # hourly vol floor (avoid div-by-tiny)
 VOL_TARGET = 0.010            # hourly index vol above which gross trims
 VOL_TRIM_MAX = 0.25           # max fractional trim from vol targeting
@@ -133,14 +132,12 @@ def z_return(log_closes, horizon):
 
 
 def name_score(log_closes, index_24h):
-    """Relative-strength score for one symbol.
+    """Name score: mild dip tilt plus dominant stabilisation.
 
-    Two parts: 24h return relative to the equal-weight index (in
-    vol units, so a calm name's outperformance counts for more),
-    plus 6h stabilisation (a name that has stopped falling scores
-    above one still sliding). Deliberately *not* an oversold tilt:
-    buying the weakest names into a broad sell-off was the old
-    book's drag.
+    24h return relative to the index enters with a small negative
+    weight (hourly mean reversion), while 6h stabilisation enters
+    positively and larger, so the favoured name is oversold *and*
+    turning, never merely the weakest name in a sell-off.
     """
     excess = horizon_return(log_closes, 24) - index_24h
     back = min(24, max(1, len(log_closes) - 1))
@@ -297,10 +294,11 @@ class Bot:
         return gross * (1.0 - trim)
 
     def targets(self, gross, snap):
-        """Target weights: inverse-vol base, strength tilt, caps.
+        """Target weights: sqrt-inverse-vol base, score tilt, caps.
 
-        Base weight is proportional to 1/vol, so each name
-        contributes roughly equal risk; the tilt multiplies by
+        Base weight is proportional to 1/sqrt(vol): calmer names
+        get more, without the concentration a full 1/vol rule
+        creates in the single calmest name; the tilt multiplies by
         exp(TILT_SCALE * score). Caps are then enforced by
         water-filling: overflow from capped names is redistributed
         to names with room, repeatedly, so the book actually
@@ -315,7 +313,7 @@ class Bot:
         for s in chosen:
             vol = hourly_vol(self.history[s])
             score = name_score(self.history[s], snap["ret24"])
-            raw[s] = math.exp(TILT_SCALE * score) / vol
+            raw[s] = math.exp(TILT_SCALE * score) / math.sqrt(vol)
         total = sum(raw.values())
         target = {s: gross * raw[s] / total for s in chosen}
         # Water-fill under the per-symbol cap.
