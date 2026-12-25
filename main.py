@@ -43,15 +43,15 @@ import sys
 STARTER_GROSS = 0.99          # equal-weight basket on the first bar
 MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap 0.25)
 GROSS_FULL = 0.99
-GROSS_MID = 0.70
-GROSS_LOW = 0.30
-GROSS_FLAT = 0.18
+GROSS_MID = 0.65
+GROSS_LOW = 0.28
+GROSS_FLAT = 0.14
 BAND = 0.03                   # ignore target changes under 3% equity
 
 # --- State-machine thresholds (index = equal-weight log return) -----
 CUT_MID_RET = -0.012          # early trim: down 1.2% with weak breadth
 CUT_RET = -0.025              # decisive cut to LOW
-CRASH_RET = -0.05             # crash: cut to FLAT immediately
+CRASH_RET = -0.06             # crash: cut to FLAT immediately
 FAST_DROP_12H = -0.04         # 12h index drop that cuts regardless
 RERISK_RET = -0.01            # since-start level allowing MID again
 COOLDOWN_CUT = 5              # bars between successive de-risk steps
