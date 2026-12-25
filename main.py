@@ -43,9 +43,9 @@ import sys
 STARTER_GROSS = 0.99          # equal-weight basket on the first bar
 MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap 0.25)
 GROSS_FULL = 0.99
-GROSS_MID = 0.65
-GROSS_LOW = 0.28
-GROSS_FLAT = 0.14
+GROSS_MID = 0.70
+GROSS_LOW = 0.30
+GROSS_FLAT = 0.18
 BAND = 0.03                   # ignore target changes under 3% equity
 
 # --- State-machine thresholds (index = equal-weight log return) -----
