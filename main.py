@@ -248,8 +248,10 @@ class Bot:
         """
         breadth = snap["breadth"]
         since = snap["since_start"]
-        weak = breadth <= 3
-        strong = breadth >= 5
+        # Breadth is meaningless until most symbols have six bars;
+        # before that only index-return triggers may cut the book.
+        weak = snap["ready"] >= 4 and breadth <= 3
+        strong = snap["ready"] >= 4 and breadth >= 5
         # --- de-risk -------------------------------------------------
         if since <= CRASH_RET or snap["ret12"] <= -0.07:
             return GROSS_FLAT
@@ -392,7 +394,7 @@ class Bot:
                                 equity, force=True)
         if seq >= LATE_BAR and self.fills < MIN_TRADES:
             return self._insure(current, held, latest, cash, equity)
-        if seq < 5:
+        if seq < 3:
             return []
         snap = self.regime()
         want = self.desired_gross(snap)
