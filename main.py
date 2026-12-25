@@ -58,9 +58,9 @@ COOLDOWN_CUT = 5              # bars between successive de-risk steps
 COOLDOWN_RERISK = 12          # bars before any re-risk step
 
 # --- Allocation -------------------------------------------------------
-W_STRENGTH = -0.25            # mild 24h dip tilt (mean reversion)
-W_TURN = 0.55                 # 6h stabilisation tilt dominates
-TILT_SCALE = 0.20             # softmax temperature for the tilt
+W_STRENGTH = -0.65            # 24h dip tilt (mean reversion)
+W_TURN = 0.35                 # 6h stabilisation tilt
+TILT_SCALE = 0.15             # softmax temperature for the tilt
 VOL_FLOOR = 0.002             # hourly vol floor (avoid div-by-tiny)
 VOL_TARGET = 0.010            # hourly index vol above which gross trims
 VOL_TRIM_MAX = 0.25           # max fractional trim from vol targeting
@@ -258,10 +258,13 @@ class Bot:
                 or snap["ret12"] <= FAST_DROP_12H
                 or (snap["ret6"] <= -0.025 and weak)):
             return GROSS_LOW
-        if self.gross > GROSS_MID and (
+        if self.gross > GROSS_LOW and (
                 (since <= CUT_MID_RET and weak)
                 or snap["ret12"] <= -0.025):
-            return GROSS_MID
+            # Decisive first cut: MID is a re-risk step, not a
+            # halfway house on the way down -- staging through it
+            # held too much exposure through the opening fall.
+            return GROSS_LOW
         # --- re-risk (one step, confirmed recovery only) -------------
         recovering = snap["ret12"] > 0.005 and snap["ret6"] > 0.0
         if self.gross == GROSS_FLAT and breadth >= 4 and recovering:
@@ -313,7 +316,7 @@ class Bot:
         for s in chosen:
             vol = hourly_vol(self.history[s])
             score = name_score(self.history[s], snap["ret24"])
-            raw[s] = math.exp(TILT_SCALE * score) / math.sqrt(vol)
+            raw[s] = math.exp(TILT_SCALE * score) / vol ** 0.25
         total = sum(raw.values())
         target = {s: gross * raw[s] / total for s in chosen}
         # Water-fill under the per-symbol cap.
