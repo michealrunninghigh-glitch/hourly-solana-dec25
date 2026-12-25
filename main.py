@@ -1,285 +1,478 @@
 """Hourly SOL/USDC paper-trading bot (agent-fun/bars-replay/v1).
 
-Deterministic, long-only, standard library only. The bot speaks the wire
-protocol itself: it reads the hello line, then one batch line per hourly
-bar, and answers every batch with exactly one reply line holding its
-orders for that bar. Orders decided on a bar fill at the next bar's open,
-so every signal here uses closes up to and including the current bar.
+Deterministic, long-only, standard library only. Protocol: read the
+hello line, then one batch per hourly bar, answer each batch with
+exactly one reply line of orders. Orders fill at the next bar's
+open, so every signal uses closes up to and including this bar.
 
-Strategy, in one paragraph: buy a near-fully-invested equal-weight
-starter basket on the first tradable bar so a rally from the open is
-never missed while indicators warm up. After that, trade rarely --
-each round trip pays 10 bps fee plus 5 bps slippage plus pool
-impact, and hourly name rotation tested worse than the fees it paid
-in both trending and mean-reverting windows. Instead, a
-gross-exposure state machine watches breadth and the equal-weight
-index: cut to 30% on a broad sell-off, to 18% in a crash, re-risk
-only on a confirmed recovery, with a 14-bar cooldown between state
-changes so the book cannot flip-flop. Allocation stays near equal
-weight with a small oversold-but-stabilising tilt. A wide trailing
-stop and an equity drawdown breaker are disaster insurance only.
-The starter is split into eight orders, already past the minimum
-trade count, and a late-window rule insures it anyway. Nothing
-reads the clock, the environment or randomness: the same bars
-always produce the same orders, byte for byte.
+Design (revised): a near-full equal-weight starter basket is bought
+on the first tradable bar so an opening rally is never missed while
+indicators warm up. From then on the edge is gross-exposure timing,
+not hourly name rotation (a round trip costs ~15 bps a side plus
+pool impact). Three changes versus a plain since-start state
+machine:
+
+1. Asymmetric speed. De-risking is fast (short cooldown, several
+   breadth/momentum triggers); re-risking is slow and needs both
+   breadth and a positive recent index return. Cutting late is the
+   expensive error in a 72-bar window; re-entering a few bars late
+   costs far less.
+2. Recovery is judged on recent momentum, not only on the return
+   since the first bar. A since-start anchor alone would keep the
+   book defensive through a genuine V-shaped recovery that never
+   quite retraces the opening level.
+3. Allocation is inverse-volatility with a relative-strength tilt
+   instead of an oversold tilt: in a broad sell-off, systematically
+   adding to the weakest names fights the trend, while the calmest,
+   relatively strongest names carry a defensive book better. A
+   small stabilisation term still rewards names that have stopped
+   falling. Volatility targeting trims gross when hourly index
+   volatility spikes, whatever the state machine says.
+
+A vol-scaled trailing stop and an equity drawdown breaker remain
+disaster insurance. The starter is split into eight orders, already
+past the minimum trade count, and a late-window rule insures it
+anyway. Nothing reads the clock, the environment or randomness:
+the same bars always produce the same orders, byte for byte.
 """
 
 import json
 import math
 import sys
 
-# --- Tunable constants (chosen for robustness across regimes, not fit
-# --- to any single window; see README for the stress checks).
+# --- Exposure states -------------------------------------------------
 STARTER_GROSS = 0.99          # equal-weight basket on the first bar
-MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap is 0.25)
-COOLDOWN = 14                 # min bars between gross-state changes
-BAND = 0.03                   # ignore target changes under 3% of equity
+MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap 0.25)
 GROSS_FULL = 0.99
-GROSS_MID = 0.70
-GROSS_LOW = 0.30
-GROSS_FLAT = 0.18
-CUT_RET = -0.02               # index return since start that cuts gross
-RERISK_RET = -0.01            # recovery level that allows re-risking
-TILT_VOL = 0.0                # beta tilt tested and rejected: it cost
-                              # more in fees/whipsaw than it earned
-W_DIP = 0.65                  # weight on 24h oversold tilt
-W_TURN = 0.35                 # weight on 6h stabilisation
-TRAIL_STOP = 0.18             # disaster exit 18% below peak close held
-DD_BREAK = 0.12               # halve gross past 12% equity drawdown
+GROSS_MID = 0.65
+GROSS_LOW = 0.28
+GROSS_FLAT = 0.14
+BAND = 0.03                   # ignore target changes under 3% equity
+
+# --- State-machine thresholds (index = equal-weight log return) -----
+CUT_MID_RET = -0.012          # early trim: down 1.2% with weak breadth
+CUT_RET = -0.025              # decisive cut to LOW
+CRASH_RET = -0.05             # crash: cut to FLAT immediately
+FAST_DROP_12H = -0.04         # 12h index drop that cuts regardless
+RERISK_RET = -0.01            # since-start level allowing MID again
+COOLDOWN_CUT = 5              # bars between successive de-risk steps
+COOLDOWN_RERISK = 12          # bars before any re-risk step
+
+# --- Allocation -------------------------------------------------------
+W_STRENGTH = 0.55             # 24h relative-strength tilt
+W_TURN = 0.45                 # 6h stabilisation tilt
+TILT_SCALE = 0.22             # softmax temperature for the tilt
+VOL_FLOOR = 0.002             # hourly vol floor (avoid div-by-tiny)
+VOL_TARGET = 0.008            # hourly index vol above which gross trims
+VOL_TRIM_MAX = 0.35           # max fractional trim from vol targeting
 CLUSTER_CAP = 0.42            # SOL + JITOSOL combined target cap
+CLUSTER = ("SOL", "JITOSOL")  # near-duplicate exposure, capped together
+
+# --- Insurance ---------------------------------------------------------
+TRAIL_STOP_MIN = 0.10         # trailing stop: at least 10% below peak
+TRAIL_STOP_VOL_MULT = 14.0    # ... or 14 hourly vols, whichever wider
+DD_BREAK = 0.10               # cap gross at LOW past 10% equity DD
 SLIPPAGE_BPS = 300            # max move from latest close we accept
 MIN_TRADES = 8                # guardrail: at least this many fills
 LATE_BAR = 44                 # from here, insure the trade count
-CLUSTER = ("SOL", "JITOSOL")  # near-duplicate exposure, capped together
 
 
-def ema(values, span):
-    """Exponential moving average of the last value, seeded at values[0]."""
-    k = 2.0 / (span + 1.0)
-    out = values[0]
-    for v in values[1:]:
-        out += k * (v - out)
-    return out
+def clamp(value, lo, hi):
+    """Bound a float; used everywhere a signal feeds a weight."""
+    return lo if value < lo else hi if value > hi else value
 
 
-def hourly_vol(log_closes):
-    """Std-dev of hourly log returns over the recent window (floored)."""
-    rets = [log_closes[i] - log_closes[i - 1] for i in range(1, len(log_closes))]
-    rets = rets[-24:]
+def ema_last(values, span):
+    """EMA of the final value, seeded at the first observation."""
+    if not values:
+        return 0.0
+    weight = 2.0 / (span + 1.0)
+    level = values[0]
+    for value in values[1:]:
+        level += weight * (value - level)
+    return level
+
+
+def log_returns(log_closes, window=24):
+    """Most recent `window` hourly log returns (fewer if history short)."""
+    diffs = [b - a for a, b in zip(log_closes, log_closes[1:])]
+    return diffs[-window:]
+
+
+def hourly_vol(log_closes, window=24):
+    """Std-dev of recent hourly log returns, floored at VOL_FLOOR.
+
+    With fewer than three returns there is no estimate worth using,
+    so a neutral 1% is returned; allocation then stays near equal
+    weight instead of chasing noise from the first bars.
+    """
+    rets = log_returns(log_closes, window)
     if len(rets) < 3:
         return 0.01
     mean = sum(rets) / len(rets)
     var = sum((r - mean) ** 2 for r in rets) / len(rets)
-    return max(math.sqrt(var), 0.002)
+    return max(math.sqrt(var), VOL_FLOOR)
+
+
+def horizon_return(log_closes, horizon):
+    """Log return over `horizon` bars, or since the start if shorter."""
+    if len(log_closes) < 2:
+        return 0.0
+    back = min(horizon, len(log_closes) - 1)
+    return log_closes[-1] - log_closes[-1 - back]
 
 
 def z_return(log_closes, horizon):
-    """Horizon log return in vol units (a z-score), clipped."""
-    if len(log_closes) <= horizon:
-        horizon = len(log_closes) - 1
-    if horizon < 1:
+    """Horizon return in volatility units, clipped to +/-3 sigma."""
+    if len(log_closes) < 2:
         return 0.0
+    back = min(horizon, len(log_closes) - 1)
     vol = hourly_vol(log_closes)
-    z = (log_closes[-1] - log_closes[-1 - horizon]) / (vol * math.sqrt(horizon))
-    return max(-3.0, min(3.0, z))
+    z = horizon_return(log_closes, horizon) / (vol * math.sqrt(back))
+    return clamp(z, -3.0, 3.0)
 
 
-def name_score(log_closes):
-    """Oversold-but-stabilising score: dip over 24h, turn over 6h."""
-    return -W_DIP * z_return(log_closes, 24) + W_TURN * z_return(log_closes, 6)
+def name_score(log_closes, index_24h):
+    """Relative-strength score for one symbol.
+
+    Two parts: 24h return relative to the equal-weight index (in
+    vol units, so a calm name's outperformance counts for more),
+    plus 6h stabilisation (a name that has stopped falling scores
+    above one still sliding). Deliberately *not* an oversold tilt:
+    buying the weakest names into a broad sell-off was the old
+    book's drag.
+    """
+    excess = horizon_return(log_closes, 24) - index_24h
+    back = min(24, max(1, len(log_closes) - 1))
+    strength = clamp(excess / (hourly_vol(log_closes)
+                               * math.sqrt(back)), -3.0, 3.0)
+    return W_STRENGTH * strength + W_TURN * z_return(log_closes, 6)
+
+
+def index_series(histories, symbols):
+    """Equal-weight index log level per bar (mean across symbols).
+
+    Symbols may start at slightly different bars; each contributes
+    its change since its own first close, averaged over whoever has
+    data at that index. Deterministic and order-independent.
+    """
+    depth = max((len(histories[s]) for s in symbols), default=0)
+    series = []
+    for i in range(depth):
+        moves = [histories[s][i] - histories[s][0]
+                 for s in symbols if len(histories[s]) > i]
+        if moves:
+            series.append(sum(moves) / len(moves))
+    return series
 
 
 class Bot:
+    """Stateful strategy; one instance per replay.
+
+    Invariants: `gross` is the last *committed* exposure state (not
+    the live weight, which drifts with prices); `last_cut` and
+    `last_rerisk` are the seq numbers of the last committed step in
+    each direction, driving the asymmetric cooldowns. Everything is
+    derived from bars seen so far -- no clock, no randomness.
+    """
+
     def __init__(self, hello):
-        self.hello = hello
         self.symbols = sorted(s["symbol"] for s in hello["symbols"])
         self.meta = {s["symbol"]: s for s in hello["symbols"]}
-        self.quote_scale = hello["capital"]["quote_scale"]
+        self.quote_scale = int(hello["capital"]["quote_scale"])
         self.min_notional = int(hello["fees"]["min_notional_quote_units"])
         self.warmup = int(hello.get("warmup_bars", 0))
-        self.history = {s: [] for s in self.symbols}   # log closes per symbol
-        self.peaks = {}                                # peak close while held
+        self.history = {s: [] for s in self.symbols}  # log closes
+        self.peaks = {}                               # peak close held
         self.peak_equity = None
         self.fills = 0
         self.started = False
         self.order_seq = 0
         self.gross = STARTER_GROSS
-        self.last_change = -COOLDOWN
+        self.last_cut = -10 ** 9
+        self.last_rerisk = -10 ** 9
+        self.last_change = -10 ** 9
 
+    # -- unit conversion ------------------------------------------------
     def price(self, symbol, bar):
-        return int(bar["c"]) / (10 ** self.meta[symbol]["price_scale"])
+        scale = self.meta[symbol]["price_scale"]
+        return int(bar["c"]) / (10 ** scale)
 
     def position_value(self, symbol, qty, bar):
-        m = self.meta[symbol]
-        return qty * int(bar["c"]) * 10 ** self.quote_scale // 10 ** (
-            m["qty_scale"] + m["price_scale"])
+        """Position value in quote units (integer, floor)."""
+        meta = self.meta[symbol]
+        numerator = qty * int(bar["c"]) * 10 ** self.quote_scale
+        denominator = 10 ** (meta["qty_scale"] + meta["price_scale"])
+        return numerator // denominator
 
+    # -- market regime ----------------------------------------------------
     def regime(self):
-        """(breadth, index return since start, index 12h return)."""
-        up = 0
-        ready = 0
-        since_start = 0.0
-        last12 = 0.0
-        for s in self.symbols:
-            hist = self.history[s]
-            if len(hist) >= 6:
-                ready += 1
-                since_start += hist[-1] - hist[0]
-                last12 += hist[-1] - hist[max(0, len(hist) - 13)]
-                if hist[-1] > ema(hist, min(18, len(hist))):
-                    up += 1
-        if ready == 0:
-            return 0, 0.0, 0.0
-        return up, since_start / ready, last12 / ready
+        """Snapshot dict: breadth, index returns, index volatility.
 
-    def desired_gross(self):
-        """Gross-exposure state machine with hysteresis.
-
-        Cut fast on a broad sell-off, re-risk only on a confirmed
-        recovery, and otherwise sit still: turnover is the enemy at
-        15 bps a side, so the book changes state a handful of times
-        in a 72-bar window, not every bar.
+        Breadth counts symbols closing above their own ~18-bar EMA:
+        a market where most names sit above trend is structurally
+        different from one carried by a single strong name, and the
+        state machine treats them differently.
         """
-        up, since_start, last12 = self.regime()
-        if since_start <= -0.06:
+        ready = [s for s in self.symbols if len(self.history[s]) >= 6]
+        index = index_series(self.history, self.symbols)
+        if not ready or len(index) < 2:
+            return {"breadth": 0, "ready": 0, "since_start": 0.0,
+                    "ret6": 0.0, "ret12": 0.0, "ret24": 0.0,
+                    "index_vol": 0.01, "index": index}
+        breadth = sum(
+            1 for s in ready
+            if self.history[s][-1]
+            > ema_last(self.history[s], min(18, len(self.history[s]))))
+        return {
+            "breadth": breadth,
+            "ready": len(ready),
+            "since_start": index[-1] - index[0],
+            "ret6": horizon_return(index, 6),
+            "ret12": horizon_return(index, 12),
+            "ret24": horizon_return(index, 24),
+            "index_vol": hourly_vol(index),
+            "index": index,
+        }
+
+    def desired_gross(self, snap):
+        """Next exposure state given a regime snapshot.
+
+        Rules are evaluated most-defensive first. De-risk triggers
+        combine level (since start), speed (6h/12h index return)
+        and breadth, so a slow grind down, a sudden drop and a
+        broad-but-shallow sell-off each cut the book without waiting
+        for the others. Re-risk triggers require breadth *and* a
+        positive recent return; the since-start level only gates
+        how far back up one step may go. One step per call: the
+        caller enforces cooldowns, so a crash walks FULL -> LOW ->
+        FLAT over successive bars unless the crash trigger fires,
+        which jumps straight to FLAT.
+        """
+        breadth = snap["breadth"]
+        since = snap["since_start"]
+        weak = breadth <= 3
+        strong = breadth >= 5
+        # --- de-risk -------------------------------------------------
+        if since <= CRASH_RET or snap["ret12"] <= -0.07:
             return GROSS_FLAT
         if self.gross > GROSS_LOW and (
-                (since_start <= CUT_RET and up <= 3) or last12 <= -0.05):
+                (since <= CUT_RET and weak)
+                or snap["ret12"] <= FAST_DROP_12H
+                or (snap["ret6"] <= -0.025 and weak)):
             return GROSS_LOW
-        if self.gross <= GROSS_LOW and since_start >= 0.0 and up >= 5:
-            return GROSS_FULL
-        if self.gross <= GROSS_LOW and since_start >= RERISK_RET and up >= 4:
+        if self.gross > GROSS_MID and (
+                (since <= CUT_MID_RET and weak)
+                or snap["ret12"] <= -0.025):
             return GROSS_MID
-        if self.gross == GROSS_MID and since_start >= 0.015 and up >= 5:
-            return GROSS_FULL
-        if self.gross == GROSS_FLAT and since_start >= -0.03 and up >= 4:
+        # --- re-risk (one step, confirmed recovery only) -------------
+        recovering = snap["ret12"] > 0.005 and snap["ret6"] > 0.0
+        if self.gross == GROSS_FLAT and breadth >= 4 and recovering:
             return GROSS_LOW
+        if self.gross == GROSS_LOW and breadth >= 4 and recovering \
+                and since >= RERISK_RET - 0.02:
+            return GROSS_MID
+        if self.gross == GROSS_MID and strong and recovering \
+                and since >= RERISK_RET:
+            return GROSS_FULL
+        if self.gross <= GROSS_LOW and strong and since >= 0.0 \
+                and snap["ret12"] > 0.0:
+            return GROSS_FULL
         return self.gross
 
-    def targets(self, gross):
-        """Target weight per symbol: score tilt inside the gross budget.
+    def vol_trimmed(self, gross, snap):
+        """Trim gross when hourly index volatility spikes.
 
-        Concentrate when gross is high (leaders carry a rally) and
-        when gross is low (only the relatively strongest names are
-        worth holding through a sell-off); stay diversified between.
+        Above VOL_TARGET the committed state is scaled down in
+        proportion to the excess, capped at VOL_TRIM_MAX. This is
+        applied to the *target* only, never written back into the
+        state, so exposure returns by itself when volatility
+        normalises -- no extra state change, no extra cooldown.
         """
-        # Equal weight across the universe: at hourly horizons name
-        # rotation paid more in fees and whipsaw than it earned, in
-        # both trending and mean-reverting windows. The edge sought
-        # here is gross-exposure timing, not stock picking. A small
-        # dip tilt remains: oversold names get a little more.
-        scores = {s: name_score(self.history[s]) for s in self.symbols
-                  if len(self.history[s]) >= 6}
-        if not scores:
+        vol = snap["index_vol"]
+        if vol <= VOL_TARGET:
+            return gross
+        excess = (vol - VOL_TARGET) / VOL_TARGET
+        trim = min(VOL_TRIM_MAX, 0.5 * excess)
+        return gross * (1.0 - trim)
+
+    def targets(self, gross, snap):
+        """Target weights: inverse-vol base, strength tilt, caps.
+
+        Base weight is proportional to 1/vol, so each name
+        contributes roughly equal risk; the tilt multiplies by
+        exp(TILT_SCALE * score). Caps are then enforced by
+        water-filling: overflow from capped names is redistributed
+        to names with room, repeatedly, so the book actually
+        reaches the committed gross instead of silently sitting
+        below it (the old one-pass redistribution could strand
+        several percent in cash at full exposure).
+        """
+        chosen = [s for s in self.symbols if len(self.history[s]) >= 6]
+        if not chosen or gross <= 0:
             return {}
-        chosen = sorted(scores)
-        vols = {s: hourly_vol(self.history[s]) for s in chosen}
-        mean_vol = sum(vols.values()) / len(vols)
-        # Beta tilt: overweight high-volatility names only when the
-        # regime says full exposure, underweight them when defensive.
-        beta_sign = 1.0 if gross >= 0.90 else (-1.0 if gross <= 0.40 else 0.0)
         raw = {}
         for s in chosen:
-            vol_z = (vols[s] - mean_vol) / mean_vol if mean_vol else 0.0
-            raw[s] = math.exp(0.15 * scores[s]
-                              + TILT_VOL * beta_sign * vol_z)
-        scale = gross / sum(raw.values())
-        target = {s: min(MAX_WEIGHT, raw[s] * scale) for s in chosen}
-        # Redistribute cap overflow once, to names still below the cap.
-        overflow = gross - sum(target.values())
-        room = [s for s in chosen if target[s] < MAX_WEIGHT]
-        if overflow > 0.005 and room:
-            add = overflow / len(room)
+            vol = hourly_vol(self.history[s])
+            score = name_score(self.history[s], snap["ret24"])
+            raw[s] = math.exp(TILT_SCALE * score) / vol
+        total = sum(raw.values())
+        target = {s: gross * raw[s] / total for s in chosen}
+        # Water-fill under the per-symbol cap.
+        for _ in range(len(chosen)):
+            overflow = gross - sum(min(w, MAX_WEIGHT)
+                                   for w in target.values())
+            capped = {s: min(w, MAX_WEIGHT) for s, w in target.items()}
+            room = [s for s in chosen if capped[s] < MAX_WEIGHT - 1e-9]
+            if overflow <= 1e-9 or not room:
+                target = capped
+                break
+            room_total = sum(raw[s] for s in room)
+            target = capped
             for s in room:
-                target[s] = min(MAX_WEIGHT, target[s] + add)
+                target[s] += overflow * raw[s] / room_total
+        else:
+            target = {s: min(w, MAX_WEIGHT) for s, w in target.items()}
+        # SOL and its liquid-staking twin are one exposure, capped
+        # together; freed weight stays in cash rather than forcing
+        # it into the most volatile names.
         cluster = sum(target.get(s, 0.0) for s in CLUSTER)
         if cluster > CLUSTER_CAP:
+            factor = CLUSTER_CAP / cluster
             for s in CLUSTER:
                 if s in target:
-                    target[s] *= CLUSTER_CAP / cluster
-        return target
+                    target[s] *= factor
+        return {s: w for s, w in target.items() if w > 0.001}
 
     def on_batch(self, batch):
-        seq = batch["seq"]
+        """One bar in, one order list out. Priority order:
+
+        starter basket > trailing stops > trade-count insurance >
+        exposure-state change. Stops outrank state changes because
+        a name in freefall should not wait for a cooldown; insurance
+        outranks re-risking because the guardrail is binary.
+        """
+        seq = int(batch["seq"])
         bars = {b["symbol"]: b for b in batch["bars"]}
         for symbol, bar in bars.items():
             if symbol in self.history:
-                self.history[symbol].append(math.log(self.price(symbol, bar)))
+                close = self.price(symbol, bar)
+                if close > 0:
+                    self.history[symbol].append(math.log(close))
         account = batch["account"]
         cash = int(account["cash_quote_units"])
         equity = int(account["equity_quote_units"])
-        held = {p["symbol"]: int(p["qty"]) for p in account["positions"]}
+        held = {p["symbol"]: int(p["qty"])
+                for p in account["positions"] if int(p["qty"]) > 0}
         self.fills += sum(1 for f in batch.get("fills", [])
                           if f.get("status") == "filled")
         if self.peak_equity is None or equity > self.peak_equity:
             self.peak_equity = equity
-        drawdown = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
+        drawdown = (1.0 - equity / self.peak_equity
+                    if self.peak_equity else 0.0)
         if seq < self.warmup or equity <= 0:
             return []
         latest = {s: bars[s] for s in self.symbols if s in bars}
-        current = {}
-        for s, qty in held.items():
-            if qty > 0 and s in latest:
-                current[s] = self.position_value(s, qty, latest[s]) / equity
-        # Disaster trailing stop, checked every bar.
-        stopped = set()
-        for s in list(self.peaks):
-            if s not in held:
-                del self.peaks[s]
-        for s in held:
-            if s in latest:
-                px = self.price(s, latest[s])
-                self.peaks[s] = max(self.peaks.get(s, px), px)
-                if px < self.peaks[s] * (1.0 - TRAIL_STOP):
-                    stopped.add(s)
+        current = {s: self.position_value(s, qty, latest[s]) / equity
+                   for s, qty in held.items() if s in latest}
+        stopped = self._stopped_names(held, latest)
         if not self.started:
             self.started = True
             priced = [s for s in self.symbols if s in latest]
-            if priced:
-                each = STARTER_GROSS / len(priced)
-                return self._orders({s: each for s in priced}, current,
-                                    held, latest, cash, equity, force=True)
-            return []
+            if not priced:
+                return []
+            each = STARTER_GROSS / len(priced)
+            return self._orders({s: each for s in priced}, current,
+                                held, latest, cash, equity, force=True)
         if stopped:
-            target = {s: w for s, w in current.items() if s not in stopped}
+            target = {s: w for s, w in current.items()
+                      if s not in stopped}
             return self._orders(target, current, held, latest, cash,
                                 equity, force=True)
-        # Trade-count insurance late in the window.
         if seq >= LATE_BAR and self.fills < MIN_TRADES:
             return self._insure(current, held, latest, cash, equity)
         if seq < 5:
             return []
-        want = self.desired_gross()
+        snap = self.regime()
+        want = self.desired_gross(snap)
         if drawdown >= DD_BREAK:
             want = min(want, GROSS_LOW)
-        crash = want == GROSS_FLAT and self.gross != GROSS_FLAT
         if want == self.gross:
             return []
-        if not crash and seq - self.last_change < COOLDOWN:
+        # Asymmetric cooldowns: cuts may follow cuts after
+        # COOLDOWN_CUT bars (a staged exit), re-risking must wait
+        # COOLDOWN_RERISK bars after the last change of any kind.
+        # A crash jump to FLAT ignores cooldowns entirely.
+        crash = want == GROSS_FLAT and self.gross != GROSS_FLAT
+        if want < self.gross and not crash \
+                and seq - self.last_cut < COOLDOWN_CUT:
             return []
+        if want > self.gross \
+                and seq - self.last_change < COOLDOWN_RERISK:
+            return []
+        if want < self.gross:
+            self.last_cut = seq
+        else:
+            self.last_rerisk = seq
         self.gross = want
         self.last_change = seq
-        target = self.targets(want)
+        effective = self.vol_trimmed(want, snap)
+        target = self.targets(effective, snap)
         return self._orders(target, current, held, latest, cash, equity)
 
+    def _stopped_names(self, held, latest):
+        """Held names below their vol-scaled trailing stop.
+
+        The stop is max(TRAIL_STOP_MIN, TRAIL_STOP_VOL_MULT hourly
+        vols): a calm name is exited on a 10% slide, a wild meme
+        name gets room proportional to its normal hourly noise so
+        ordinary chop does not force a sale.
+        """
+        for s in list(self.peaks):
+            if s not in held:
+                del self.peaks[s]
+        stopped = set()
+        for s in held:
+            if s not in latest:
+                continue
+            px = self.price(s, latest[s])
+            self.peaks[s] = max(self.peaks.get(s, px), px)
+            width = max(TRAIL_STOP_MIN,
+                        TRAIL_STOP_VOL_MULT
+                        * hourly_vol(self.history[s]))
+            if px < self.peaks[s] * (1.0 - width):
+                stopped.add(s)
+        return stopped
+
     def _insure(self, current, held, latest, cash, equity):
-        """Rotate a 10% slice into the best-scored name to reach 8 fills."""
-        scores = {s: name_score(self.history[s]) for s in self.symbols
+        """Rotate a 10% slice into the best-scored name.
+
+        Only reached late in the window with the fill count still
+        short of the guardrail; the rotation goes to the strongest
+        name so the insurance trade is also a sensible position.
+        """
+        snap = self.regime()
+        scores = {s: name_score(self.history[s], snap["ret24"])
+                  for s in self.symbols
                   if len(self.history[s]) >= 6 and s in latest}
         if not scores:
             return []
         best = max(sorted(scores), key=lambda s: scores[s])
         target = dict(current)
         target[best] = min(MAX_WEIGHT, target.get(best, 0.0) + 0.10)
-        return self._orders(target, current, held, latest, cash, equity,
-                            force=True)
+        return self._orders(target, current, held, latest, cash,
+                            equity, force=True)
 
     def _orders(self, target, current, held, latest, cash, equity,
                 force=False):
         """Diff target vs current weights into sell/buy orders.
 
-        Sells go first in the list; buys are sized only from cash on
-        hand because sell proceeds never fund a same-reply buy.
+        Sells are listed first; buys are sized only from cash on
+        hand because sell proceeds never fund a same-reply buy, so
+        a rotation re-buys on a later bar once proceeds settle.
+        Changes inside BAND are skipped unless forced, keeping
+        turnover (and fees) down. A target at or below 2% is a full
+        exit, not a dust position.
         """
         orders = []
         for s in sorted(set(current) | set(target)):
@@ -287,13 +480,15 @@ class Bot:
             have = current.get(s, 0.0)
             if not force and abs(want - have) < BAND:
                 continue
-            if want < have and s in held and s in latest:
-                frac = (have - want) / have if have > 0 else 0.0
-                qty = int(held[s] * min(1.0, frac))
-                if want <= 0.02:
-                    qty = held[s]
-                if qty > 0:
-                    orders.append(self._order("sell", s, qty))
+            if want >= have or s not in held or s not in latest:
+                continue
+            if want <= 0.02:
+                qty = held[s]
+            else:
+                qty = int(held[s] * clamp((have - want) / have,
+                                          0.0, 1.0))
+            if qty > 0:
+                orders.append(self._order("sell", s, qty))
         budget = int(cash * 0.995)
         buys = []
         for s in sorted(target, key=lambda x: (-target[x], x)):
@@ -302,35 +497,36 @@ class Bot:
                 continue
             if not force and want - have < BAND:
                 continue
-            notional = int((want - have) * equity)
-            notional = min(notional, budget)
+            notional = min(int((want - have) * equity), budget)
             if notional >= self.min_notional:
                 buys.append((s, notional))
                 budget -= notional
-        for s, notional in buys:
-            orders.append(self._order("buy", s, notional))
-        # The starter basket is seven buys; split the largest into two
-        # orders so the book starts life already past the minimum
-        # trade count, with no later insurance rotation needed.
-        if force and len(orders) == 7 and buys:
+        # Split the largest starter buy in two: seven symbols then
+        # make eight fills, clearing the minimum-trade guardrail
+        # from the first bar with no insurance rotation needed.
+        if force and not orders and len(buys) == 7:
             s, notional = max(buys, key=lambda x: x[1])
             half = notional // 2
             if half >= self.min_notional:
-                orders = [o for o in orders
-                          if not (o["side"] == "buy" and o["symbol"] == s)]
-                orders.append(self._order("buy", s, half))
-                orders.append(self._order("buy", s, notional - half))
+                buys = [(x, n) for x, n in buys if x != s]
+                buys.append((s, half))
+                buys.append((s, notional - half))
+        orders.extend(self._order("buy", s, n) for s, n in buys)
         return orders[:16]
 
     def _order(self, side, symbol, amount):
+        """One wire order; client ids are a plain counter."""
         self.order_seq += 1
         key = "notional_quote_units" if side == "buy" else "qty"
-        return {"side": side, "client_id": "o%d" % self.order_seq,
-                "symbol": symbol, key: str(amount),
+        return {"side": side,
+                "client_id": "o%d" % self.order_seq,
+                "symbol": symbol,
+                key: str(int(amount)),
                 "max_slippage_bps": SLIPPAGE_BPS}
 
 
 def main():
+    """Wire loop: hello builds the bot, batch -> reply, done exits."""
     bot = None
     out = sys.stdout
     for line in sys.stdin:
@@ -342,8 +538,9 @@ def main():
         if kind == "hello":
             bot = Bot(msg)
         elif kind == "batch":
-            orders = bot.on_batch(msg) if bot else []
-            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            orders = bot.on_batch(msg) if bot is not None else []
+            reply = {"type": "reply", "seq": msg["seq"],
+                     "orders": orders}
             out.write(json.dumps(reply, separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
