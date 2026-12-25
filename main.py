@@ -44,9 +44,9 @@ import sys
 STARTER_GROSS = 0.99          # equal-weight basket on the first bar
 MAX_WEIGHT = 0.24             # per-symbol target cap (hard cap 0.25)
 GROSS_FULL = 0.99
-GROSS_MID = 0.65
-GROSS_LOW = 0.28
-GROSS_FLAT = 0.14
+GROSS_MID = 0.72
+GROSS_LOW = 0.34
+GROSS_FLAT = 0.20
 BAND = 0.03                   # ignore target changes under 3% equity
 
 # --- State-machine thresholds (index = equal-weight log return) -----
@@ -63,8 +63,8 @@ W_STRENGTH = 0.55             # 24h relative-strength tilt
 W_TURN = 0.45                 # 6h stabilisation tilt
 TILT_SCALE = 0.22             # softmax temperature for the tilt
 VOL_FLOOR = 0.002             # hourly vol floor (avoid div-by-tiny)
-VOL_TARGET = 0.008            # hourly index vol above which gross trims
-VOL_TRIM_MAX = 0.35           # max fractional trim from vol targeting
+VOL_TARGET = 0.010            # hourly index vol above which gross trims
+VOL_TRIM_MAX = 0.25           # max fractional trim from vol targeting
 CLUSTER_CAP = 0.42            # SOL + JITOSOL combined target cap
 CLUSTER = ("SOL", "JITOSOL")  # near-duplicate exposure, capped together
 
@@ -270,10 +270,10 @@ class Bot:
         if self.gross == GROSS_FLAT and breadth >= 4 and recovering:
             return GROSS_LOW
         if self.gross == GROSS_LOW and breadth >= 4 and recovering \
-                and since >= RERISK_RET - 0.02:
+                and since >= RERISK_RET - 0.04:
             return GROSS_MID
         if self.gross == GROSS_MID and strong and recovering \
-                and since >= RERISK_RET:
+                and since >= RERISK_RET - 0.01:
             return GROSS_FULL
         if self.gross <= GROSS_LOW and strong and since >= 0.0 \
                 and snap["ret12"] > 0.0:
